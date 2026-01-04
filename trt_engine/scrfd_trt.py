@@ -5,7 +5,6 @@ import cv2
 import tensorrt as trt
 from cuda import cudart
 
-
 MEAN = 127.5
 STD  = 128.0
 
@@ -43,21 +42,6 @@ def trt_dtype_to_np(dt):
     if dt == trt.DataType.INT8:
         return np.int8
     raise TypeError(f"Unsupported TRT dtype: {dt}")
-
-
-def make_blob(img_bgr, out_dtype, input_hw):
-    # input_hw = (W,H)
-    ddepth = cv2.CV_16F if out_dtype == np.float16 else cv2.CV_32F
-    blob = cv2.dnn.blobFromImage(
-        img_bgr,
-        1.0 / STD,
-        input_hw,
-        (MEAN, MEAN, MEAN),
-        swapRB=True,
-        crop=False,
-        ddepth=ddepth,
-    )
-    return blob
 
 
 def distance2bbox_np(points, distance):
@@ -115,6 +99,10 @@ class SCRFD_TRT:
     """
     TensorRT runner + SCRFD decode for your 640x640 kps engine.
     Single-thread use only (one context/stream).
+
+    Changes implemented:
+      - Preprocess directly into pinned input buffer (no blobFromImage, no copyto)
+      - Accept Mono8 (H,W) directly and replicate to 3 channels in NCHW
     """
     def __init__(self, engine_path: str, det_thresh=0.5, nms_thresh=0.4):
         self.engine_path = engine_path
@@ -140,9 +128,8 @@ class SCRFD_TRT:
 
         self.input_name = None
         self.input_dtype = None
-        self.input_shape = None  # (1,3,640,640)
-        
-        self.input_hw = None     # (640,640)
+        self.input_shape = None  # (1,3,H,W)
+        self.input_hw = None     # (W,H)
 
         # Allocate all IO once
         n_io = self.engine.num_io_tensors
@@ -156,8 +143,7 @@ class SCRFD_TRT:
                 self.input_name = name
                 self.input_dtype = np_dt
 
-                # Fix shape (your engine is static 1x3x640x640)
-                # If your engine ever becomes dynamic, keep ctx.set_input_shape here.
+                # Static engine expected; keep set_input_shape for safety
                 shape = tuple(self.engine.get_tensor_shape(name))
                 self.ctx.set_input_shape(name, shape)
                 shape = tuple(self.ctx.get_tensor_shape(name))
@@ -168,7 +154,16 @@ class SCRFD_TRT:
                 shape = tuple(self.ctx.get_tensor_shape(name))
 
             nbytes = vol(shape) * np.dtype(np_dt).itemsize
-            h_ptr = ck(cudart.cudaHostAlloc(nbytes, 0), f"cudaHostAlloc {name}")
+
+            # Optional: WriteCombined for input (helps H2D in some cases)
+            flags = 0
+            if mode == trt.TensorIOMode.INPUT:
+                try:
+                    flags = int(cudart.cudaHostAllocWriteCombined)
+                except Exception:
+                    flags = 0
+
+            h_ptr = ck(cudart.cudaHostAlloc(nbytes, flags), f"cudaHostAlloc {name}")
             h_buf = (ctypes.c_uint8 * nbytes).from_address(int(h_ptr))
             h_arr = np.frombuffer(h_buf, dtype=np_dt).reshape(shape)
 
@@ -194,29 +189,88 @@ class SCRFD_TRT:
         if key in self.center_cache:
             return self.center_cache[key]
 
-        # centers per location (h*w,2), scaled to pixel coords
         centers = np.stack(np.mgrid[:h, :w][::-1], axis=-1).astype(np.float32)  # (h,w,2) x,y
         centers = (centers * stride).reshape((-1, 2))  # (h*w,2)
 
-        # SCRFD exported here uses 2 anchors per location -> duplicate centers
         if self._num_anchors > 1:
             centers = np.stack([centers] * self._num_anchors, axis=1).reshape((-1, 2))  # (h*w*2,2)
 
         self.center_cache[key] = centers
         return centers
 
-    def infer(self, img_bgr_640):
-        # preprocess into input host
-        blob = make_blob(img_bgr_640, self.input_dtype, self.input_hw)
-        if blob.shape != self.host[self.input_name].shape:
-            raise RuntimeError(f"Blob shape {blob.shape} != engine input {self.host[self.input_name].shape}")
-        np.copyto(self.host[self.input_name], blob)
+    # -------- NEW: In-place preprocess into pinned input buffer --------
+    def _preprocess_gray_inplace(self, mono8: np.ndarray, dst: np.ndarray):
+        """
+        Fast path:
+        - compute (mono - MEAN)/STD once in float32 temp
+        - cast+copy into dst float16/float32 channels
+        """
+        if mono8.dtype != np.uint8:
+            mono8 = mono8.astype(np.uint8, copy=False)
 
-        # H2D
+        # tmp_f32 = (mono - MEAN) * (1/STD)
+        np.subtract(mono8, self._mean_f32, out=self._tmp_f32, casting="unsafe")
+        self._tmp_f32 *= self._scale_f32
+
+        # replicate into 3 channels with casting once per channel
+        np.copyto(dst[0, 0], self._tmp_f32, casting="unsafe")
+        np.copyto(dst[0, 1], self._tmp_f32, casting="unsafe")
+        np.copyto(dst[0, 2], self._tmp_f32, casting="unsafe")
+
+
+
+
+
+
+
+    def _preprocess_bgr_inplace(self, bgr: np.ndarray, dst: np.ndarray):
+        """
+        bgr: (H,W,3) uint8
+        dst: (1,3,H,W) float16/float32 (pinned)
+        Equivalent to swapRB=True
+        """
+        if bgr.dtype != np.uint8:
+            bgr = bgr.astype(np.uint8, copy=False)
+
+        scale = 1.0 / float(STD)
+
+        b = bgr[:, :, 0]
+        g = bgr[:, :, 1]
+        r = bgr[:, :, 2]
+
+        np.subtract(r, MEAN, out=dst[0, 0], casting="unsafe"); dst[0, 0] *= scale
+        np.subtract(g, MEAN, out=dst[0, 1], casting="unsafe"); dst[0, 1] *= scale
+        np.subtract(b, MEAN, out=dst[0, 2], casting="unsafe"); dst[0, 2] *= scale
+
+    def infer(self, img):
+        """
+        img may be:
+          - Mono8: (H,W) uint8
+          - BGR  : (H,W,3) uint8
+        """
+        dst = self.host[self.input_name]  # pinned (1,3,H,W)
+
+        # Validate spatial shape matches engine
+        H = self.input_shape[2]
+        W = self.input_shape[3]
+        self._tmp_f32 = np.empty((H, W), dtype=np.float32)  # reused every frame
+        self._scale_f32 = np.float32(1.0 / float(STD))
+        self._mean_f32  = np.float32(MEAN)
+
+        if img.ndim == 2:
+            if img.shape != (H, W):
+                raise RuntimeError(f"Mono shape {img.shape} != expected {(H, W)}")
+            self._preprocess_gray_inplace(img, dst)
+        else:
+            if img.shape[:2] != (H, W) or img.shape[2] != 3:
+                raise RuntimeError(f"BGR shape {img.shape} != expected {(H, W, 3)}")
+            self._preprocess_bgr_inplace(img, dst)
+
+        # H2D (from pinned)
         ck(cudart.cudaMemcpyAsync(
             self.dev[self.input_name],
-            self.host[self.input_name].ctypes.data,
-            self.host[self.input_name].nbytes,
+            dst.ctypes.data,
+            dst.nbytes,
             cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
             self.stream
         ), "H2D")
@@ -238,8 +292,6 @@ class SCRFD_TRT:
             ), f"D2H {name}")
 
         ck(cudart.cudaStreamSynchronize(self.stream), "sync")
-
-        # return a view dict (do not copy)
         return self.host
 
     def decode(self, outputs, max_num=1):
@@ -256,24 +308,24 @@ class SCRFD_TRT:
             b_key = f"bbox_{stride}"
             k_key = f"kps_{stride}"
 
-            scores = outputs[s_key][0, :, 0].astype(np.float32, copy=False)    # (K,)
-            bbox_d = outputs[b_key][0, :, :].astype(np.float32, copy=False)    # (K,4)
-            kps_d  = outputs[k_key][0, :, :].astype(np.float32, copy=False)    # (K,10)
+            # Keep as-is (fp16 or fp32) for thresholding
+            scores0 = outputs[s_key][0, :, 0]  # (K,)
 
-            # distances are in "stride units" in SCRFD; engine already outputs in that space.
-            bbox_d = bbox_d * float(stride)
-            kps_d  = kps_d  * float(stride)
-
-            centers = self._get_centers(stride, input_h, input_w)  # (K,2)
-
-            # threshold
-            keep = np.where(scores >= self.det_thresh)[0]
+            keep = np.where(scores0 >= self.det_thresh)[0]
             if keep.size == 0:
                 continue
 
-            scores_k = scores[keep]
-            bboxes_k = distance2bbox_np(centers[keep], bbox_d[keep])
-            kpss_k   = distance2kps_np(centers[keep], kps_d[keep]).reshape((-1, 5, 2))
+            # Convert only kept entries
+            scores_k = scores0[keep].astype(np.float32, copy=False)
+
+            bbox_d = outputs[b_key][0, keep, :].astype(np.float32, copy=False) * float(stride)  # (M,4)
+            kps_d  = outputs[k_key][0, keep, :].astype(np.float32, copy=False) * float(stride)  # (M,10)
+
+            centers_all = self._get_centers(stride, input_h, input_w)  # (K,2)
+            centers = centers_all[keep]  # (M,2)
+
+            bboxes_k = distance2bbox_np(centers, bbox_d)
+            kpss_k   = distance2kps_np(centers, kps_d).reshape((-1, 5, 2))
 
             all_scores.append(scores_k)
             all_bboxes.append(bboxes_k)
@@ -301,6 +353,6 @@ class SCRFD_TRT:
 
         return dets, kpss
 
-    def detect(self, img_bgr_640, max_num=1):
-        outputs = self.infer(img_bgr_640)
+    def detect(self, img, max_num=1):
+        outputs = self.infer(img)
         return self.decode(outputs, max_num=max_num)

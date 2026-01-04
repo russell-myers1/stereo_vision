@@ -10,19 +10,19 @@ import cv2
 import numpy as np
 from pypylon import pylon
 
-from scrfd_trt import SCRFD_TRT  # tu wrapper TRT + decode
+from scrfd_trt import SCRFD_TRT  # UPDATED wrapper that accepts Mono8 directly
 
 # ----------------- CONFIG -----------------
 ENGINE_PATH = "/home/russell/basler/models/scrfd_500m_640_fp16.engine"
 
-INPUT_SIZE = (640, 640)   # (w, h) requerido por tu pipeline
+INPUT_SIZE = (640, 640)   # (w, h)
 DET_THRESH = 0.50
 NMS_THRESH = 0.40
-MAX_NUM    = 1            # 1 cara (rápido). Sube si quieres múltiples.
+MAX_NUM    = 1
 
 # Rates
-DETECT_HZ  = 60           # 30 / 40 / 60 / 80 / 100
-STREAM_FPS = 20           # 10 / 15 / 20 / 30
+DETECT_HZ  = 223
+STREAM_FPS = 20
 
 JPEG_QUALITY = 20
 
@@ -42,7 +42,7 @@ cv2.setNumThreads(1)
 cv2.ocl.setUseOpenCL(False)
 
 # Header layout:
-# magic(4s) seq(u32) ts_ns(u64) jpg_len(u32) reserved(u32)  => 24 bytes
+# magic(4s) seq(u32) ts_ns(u64) jpg_len(u32) reserved(u32)  => 28 bytes with this fmt
 HDR_FMT  = "<4sIQQI"
 HDR_SIZE = struct.calcsize(HDR_FMT)
 MAGIC    = b"JPG0"
@@ -141,7 +141,7 @@ class RingState:
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
 
-        # Resultados más recientes
+        # Latest detection results
         self.det_frame_id = -1
         self.det_bboxes = None
         self.det_kpss = None
@@ -169,7 +169,7 @@ def pick_latest_ready(rs: RingState, want_ready_bit: int, want_inuse_bit: int):
     return best_i
 
 
-# ----------------- DIBUJO -----------------
+# ----------------- DRAW -----------------
 def draw_dets_mono(mono, bboxes, kpss):
     if bboxes is None or len(bboxes) == 0:
         return mono
@@ -203,7 +203,7 @@ def capture_thread(rs: RingState, cam):
 
             if (mono.shape[1], mono.shape[0]) != INPUT_SIZE:
                 raise RuntimeError(
-                    f"Frame {mono.shape[1]}x{mono.shape[0]} != requerido {INPUT_SIZE[0]}x{INPUT_SIZE[1]}"
+                    f"Frame {mono.shape[1]}x{mono.shape[0]} != required {INPUT_SIZE[0]}x{INPUT_SIZE[1]}"
                 )
 
             with rs.cond:
@@ -242,13 +242,12 @@ def capture_thread(rs: RingState, cam):
 
 
 def detect_thread(rs: RingState, engine_path: str):
-    H, W = rs.h, rs.w
-    frame_det = np.empty((H, W, 3), dtype=np.uint8)
-
+    # NOTE: No BGR buffer needed anymore. We pass Mono8 directly to SCRFD_TRT.
     det = SCRFD_TRT(engine_path, det_thresh=float(DET_THRESH), nms_thresh=float(NMS_THRESH))
 
-    # warmup corto
-    dummy = np.zeros((H, W, 3), np.uint8)
+    # Warmup with Mono8
+    H, W = rs.h, rs.w
+    dummy = np.zeros((H, W), np.uint8)
     for _ in range(30):
         det.detect(dummy, max_num=MAX_NUM)
 
@@ -276,12 +275,9 @@ def detect_thread(rs: RingState, engine_path: str):
             rs.inuse[idx] |= INUSE_DET
 
         mono_ref = rs.frames[idx]
-        frame_det[..., 0] = mono_ref
-        frame_det[..., 1] = mono_ref
-        frame_det[..., 2] = mono_ref
 
         t0 = time.perf_counter()
-        bboxes, kpss = det.detect(frame_det, max_num=MAX_NUM)
+        bboxes, kpss = det.detect(mono_ref, max_num=MAX_NUM)
         t1 = time.perf_counter()
 
         with rs.cond:
@@ -329,7 +325,6 @@ def publish_thread(rs: RingState, shm, encode_params):
                 rs.cond.wait(timeout=0.01)
                 continue
 
-            fid = rs.frame_id[idx]
             rs.ready[idx] &= ~READY_PUB
             rs.inuse[idx] |= INUSE_PUB
 
